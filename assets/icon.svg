@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120" width="120" height="120">
+  <title>PAOD</title>
+  <rect x="14.00" y="14.00" width="92.00" height="92.00" rx="16.00" fill="none" stroke="#0E2A47" stroke-width="7.00"/>
+  <rect x="34.50" y="1.00" width="7.00" height="10.00" rx="2.50" fill="#0E2A47"/>
+  <rect x="34.50" y="109.00" width="7.00" height="10.00" rx="2.50" fill="#0E2A47"/>
+  <rect x="1.00" y="34.50" width="10.00" height="7.00" rx="2.50" fill="#0E2A47"/>
+  <rect x="109.00" y="34.50" width="10.00" height="7.00" rx="2.50" fill="#0E2A47"/>
+  <rect x="56.50" y="1.00" width="7.00" height="10.00" rx="2.50" fill="#0E2A47"/>
+  <rect x="56.50" y="109.00" width="7.00" height="10.00" rx="2.50" fill="#0E2A47"/>
+  <rect x="1.00" y="56.50" width="10.00" height="7.00" rx="2.50" fill="#0E2A47"/>
+  <rect x="109.00" y="56.50" width="10.00" height="7.00" rx="2.50" fill="#0E2A47"/>
+  <rect x="78.50" y="1.00" width="7.00" height="10.00" rx="2.50" fill="#0E2A47"/>
+  <rect x="78.50" y="109.00" width="7.00" height="10.00" rx="2.50" fill="#0E2A47"/>
+  <rect x="1.00" y="78.50" width="10.00" height="7.00" rx="2.50" fill="#0E2A47"/>
+  <rect x="109.00" y="78.50" width="10.00" height="7.00" rx="2.50" fill="#0E2A47"/>
+  <rect x="27.00" y="53.00" width="20.00" height="14.00" rx="4.00" fill="#1F4E86"/>
+  <rect x="51.00" y="53.00" width="9.00" height="14.00" rx="4.00" fill="#1F4E86"/>
+  <rect x="65.00" y="31.00" width="18.00" height="58.00" rx="5.00" fill="#F2A93B"/>
+  <rect x="88.00" y="53.00" width="6.00" height="14.00" rx="3.00" fill="#1F4E86"/>
+</svg>

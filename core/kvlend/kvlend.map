@@ -1,0 +1,14 @@
+/* dlsym is defined under both versions of the C library's dlsym (.symver in kvlend_host.c): GLIBC_2.34 for programs
+ * built against glibc >= 2.34, GLIBC_2.2.5 for older ones and for another preloaded interposer that looks for the
+ * next dlsym with dlvsym(RTLD_NEXT, "dlsym", "GLIBC_2.2.5") (libpaod_host.so does), so that the two compose:
+ * LD_PRELOAD=libpaod_host.so:libpaod_kvlend.so. dlvsym does not accept unversioned definitions. */
+GLIBC_2.2.5 {
+  global: dlsym;
+};
+GLIBC_2.34 {
+  global: dlsym;
+} GLIBC_2.2.5;
+PAOD_KVLEND_1 {
+  global: kv_vmm_*;
+  local: *;
+};

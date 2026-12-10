@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+*.pyo
+core/build/
+results/
+shmread_c
+validate/shmstress
+core/bubble/tests/dp/runs/
+core/runs/
+runs/

@@ -1,0 +1,40 @@
+# KernelBench level-1 problems used as short tests by the examples (KernelBench commit 423217d9).
+# The order interleaves short and long operators, so that a short run still sees a mix. Comments: median trial
+# time and peak reserved GPU memory on an idle RTX 4090 (2 warm-up calls, 5 trials).
+1_Square_matrix_multiplication_.py                    # 2.36 ms, 0.40 GiB
+58_conv_transposed_3D__asymmetric_input__asymmetric_kernel.py   # 11.4 ms, 0.79 GiB
+10_3D_tensor_matrix_multiplication.py                 # 0.96 ms, 0.39 GiB
+3_Batched_matrix_multiplication.py                    # 5.58 ms, 2.02 GiB
+61_conv_transposed_3D__square_input__square_kernel.py # 10.9 ms, 1.85 GiB
+6_Matmul_with_large_K_dimension_.py                   # 1.66 ms, 1.27 GiB
+12_Matmul_with_diagonal_matrices_.py                  # 0.15 ms, 0.33 GiB
+8_Matmul_with_irregular_shapes_.py                    # 5.63 ms, 0.43 GiB
+72_conv_transposed_3D_asymmetric_input_asymmetric_kernel___strided_padded_grouped_.py   # 16.7 ms, 0.29 GiB
+17_Matmul_with_transposed_B.py                        # 3.08 ms, 0.46 GiB
+40_LayerNorm.py                                       # 5.75 ms, 0.55 GiB
+78_conv_transposed_2D_asymmetric_input_asymmetric_kernel___padded__.py   # 11.0 ms, 2.27 GiB
+50_conv_standard_2D__square_input__square_kernel.py   # 2.89 ms, 1.12 GiB
+54_conv_standard_3D__square_input__square_kernel.py   # 3.71 ms, 2.19 GiB
+79_conv_transposed_1D_asymmetric_input_square_kernel___padded____strided____dilated__.py   # 35.7 ms, 1.52 GiB
+56_conv_standard_2D__asymmetric_input__asymmetric_kernel.py   # 8.54 ms, 1.74 GiB
+60_conv_standard_3D__square_input__asymmetric_kernel.py   # 4.72 ms, 2.01 GiB
+65_conv_transposed_2D__square_input__asymmetric_kernel.py # 8.62 ms, 1.28 GiB
+71_conv_transposed_2D__asymmetric_input__square_kernel.py # 1.87 ms, 1.28 GiB
+73_conv_transposed_3D_asymmetric_input_square_kernel__strided_padded__grouped.py   # 7.73 ms, 2.48 GiB
+75_conv_transposed_2D_asymmetric_input_asymmetric_kernel_strided__grouped____padded____dilated__.py   # 9.70 ms, 1.09 GiB
+81_conv_transposed_2D_asymmetric_input_square_kernel___dilated____padded____strided__.py   # 5.04 ms, 1.85 GiB
+82_conv_depthwise_2D_square_input_square_kernel.py    # 2.93 ms, 2.27 GiB
+88_MinGPTNewGelu.py                                   # 5.26 ms, 1.02 GiB
+#
+# Excluded (static size = inputs + parameters + output on the meta device, fp32):
+#  4, 5, 7, 9, 11, 19-39, 41-49, 51-53, 57, 63, 64, 76, 84, 87, 89-94, 96, 97, 100:
+#      static size 4-16 GiB, over the ~3 GiB budget (at this commit all elementwise, reduction,
+#      pooling, scan and loss problems and all norms except 40 are sized at 2-8 GiB per input)
+#  55, 86, 99 (3.0 GiB static, before intermediates and the 256 MiB L2 flush), 59 (5.4 GiB peak), 67 (3.3 GiB peak), 68 (5.9 GiB peak), 69 (3.3 GiB peak),
+#  70 (4.2 GiB peak), 74 (3.3 GiB peak), 98 (6.5 GiB peak): over the memory budget when run
+#  95_CrossEntropyLoss: fails in KernelBench's fp32 reference path (integer targets are cast to
+#      float, cross_entropy then rejects them)
+#  2, 13-16, 18 (plain/triangular/transposed 4096-square matmuls, 2.1-2.4 ms) and 62, 66, 77, 80,
+#  83, 85 (convs, 1.7-9 ms): fit, left out only to keep the list at 24 and not over-weight
+#      ~2-9 ms matmul/conv shapes
+#  No level-1 problem that fits the budget has a reference under 0.1 ms, so that bucket is empty.

@@ -1,0 +1,149 @@
+#!/usr/bin/env python3
+"""paod-run: start a command under PAOD.
+
+  paod-run [--gpu N|UUID] [--timeout S] -- python bench.py ...        a measurement command (guest)
+  paod-run --host -- vllm serve MODEL --port 8001 ...                 a serving engine (host)
+  paod-run --host --bubble [--gpu N] -- torchrun ... train.py ...     a training job on several cards that lends its
+                                       waits (the daemon runs with --bubble CARDS; --gpu names one of the job's cards
+                                       when the daemon has several such groups)
+  paod-run --status
+  paod-run --set-tier interactive|server [--gpu N|UUID]              change the latency tier a card protects
+
+Lent memory (the daemon runs with --kv-lend CARD or --train-lend CARD; with the libraries installed for the node the
+service or the training is started as always, without paod-run):
+  paod-run --host --kv-lend PORT -- vllm serve MODEL --port PORT ...          (the engine as it is)
+                                       the engine lends free KV-cache memory to burst tests
+  paod-run --gpu N --mem MIB --may-borrow [--max-restarts K] [--timeout S] -- python bench.py ...
+                                       the command needs MIB of device memory; what the card does not have free is
+                                       lent by the service. If the service needs it back, the command is stopped at
+                                       once and started again later (at most K times); its output from the stopped
+                                       attempt does not count. Exit status 75 when it could not be completed this way.
+
+The node daemon (paodd) starts the command, with this terminal's input and output, this directory
+and this environment. A guest waits for its turn on the card, gets libpaod_guest.so preloaded, is
+bound to its card and runs on the preparation cores; a host gets libpaod_host.so preloaded. The
+command itself is not changed. Exit status = the command's. Ctrl-C and SIGTERM are passed on.
+
+The daemon's socket: $PAOD_SOCK, else /dev/shm/paodd-<uid>/sock, else /dev/shm/paodd-0/sock.
+"""
+import json
+import os
+import signal
+import socket
+import struct
+import sys
+
+
+def find_sock():
+    cands = [os.environ.get("PAOD_SOCK"), f"/dev/shm/paodd-{os.getuid()}/sock", "/dev/shm/paodd-0/sock"]
+    for p in cands:
+        if p and os.path.exists(p):
+            return p
+    sys.exit("paod-run: no daemon socket found (is paodd running? set PAOD_SOCK)")
+
+
+def main():
+    args = sys.argv[1:]
+    req = {"op": "run", "role": "guest", "gpu": None, "timeout_s": None}
+    tier = None
+    while args and args[0] != "--":
+        a = args.pop(0)
+        if a == "--host":
+            req["role"] = "host"
+        elif a == "--gpu":
+            req["gpu"] = args.pop(0)
+        elif a == "--timeout":
+            req["timeout_s"] = float(args.pop(0))
+        elif a == "--mem":
+            req["mem_mib"] = int(args.pop(0))
+        elif a == "--may-borrow":
+            req["may_borrow"] = True
+        elif a == "--max-restarts":
+            req["max_restarts"] = int(args.pop(0))
+        elif a == "--kv-lend":
+            req["kv_lend"] = int(args.pop(0))
+        elif a == "--bubble":
+            req["bubble"] = True
+        elif a == "--status":
+            req = {"op": "status"}
+        elif a == "--set-tier":
+            tier = args.pop(0)
+        elif a in ("-h", "--help"):
+            print(__doc__)
+            return 0
+        else:
+            sys.exit(f"paod-run: unknown option {a} (put the command after --)")
+    if args and args[0] == "--":
+        args.pop(0)
+    if tier is not None:
+        req = {"op": "tier", "tier": tier, "gpu": req.get("gpu")}
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.connect(find_sock())
+    if req["op"] == "run":
+        if not args:
+            sys.exit("paod-run: no command")
+        req.update(argv=args, cwd=os.getcwd(), env=dict(os.environ))
+    body = json.dumps(req).encode()
+    socket.send_fds(s, [struct.pack("<Q", len(body))], [0, 1, 2])
+    s.sendall(body)
+
+    def forward(sig, _frame):
+        try:
+            s.sendall((json.dumps({"signal": sig}) + "\n").encode())
+        except OSError:
+            pass
+
+    signal.signal(signal.SIGINT, forward)
+    signal.signal(signal.SIGTERM, forward)
+    buf = b""
+    code = 1
+    while True:
+        try:
+            d = s.recv(65536)
+        except InterruptedError:
+            continue
+        if not d:
+            break
+        buf += d
+        while b"\n" in buf:
+            line, buf = buf.split(b"\n", 1)
+            m = json.loads(line)
+            if req["op"] == "status":
+                print(json.dumps(m, indent=1))
+                return 0
+            if req["op"] == "tier":
+                if m.get("ok"):
+                    print(json.dumps(m))
+                    return 0
+                print("paod-run:", m.get("err"), file=sys.stderr)
+                return 125
+            if m.get("ok") is False:
+                print("paod-run:", m.get("err"), file=sys.stderr)
+                return m.get("code", 125)
+            if m.get("queued") and m.get("ahead"):
+                print(f"paod-run: queued, {m['ahead']} ahead on this card", file=sys.stderr)
+            if "waiting_for_lending" in m:
+                w = m["waiting_for_lending"]
+                print(f"paod-run: waiting until the service on card {w['card']} can lend {w['mib']} MiB", file=sys.stderr)
+            if "lending" in m:
+                w = m["lending"]
+                print(f"paod-run: running on {w['mib']} MiB lent by the service on card {w['card']} (attempt {w['attempt']}); "
+                      "if the service needs it back, the command is stopped and started again", file=sys.stderr)
+            if m.get("ok") and m.get("attempt", 1) > 1:
+                print(f"paod-run: attempt {m['attempt']} started", file=sys.stderr)
+            if "interrupted" in m:
+                print(f"paod-run: attempt {m['attempt']} stopped: {m['interrupted']}; its output above does not count; "
+                      + (f"starting again once the card can lend again (at least {m['cooldown_s']:g} s)" if m.get("retry")
+                         else "not starting it again"), file=sys.stderr)
+            if "exit" in m:
+                code = m["exit"]
+                if m.get("why") not in (None, "exit"):
+                    print(f"paod-run: command ended: {m['why']}", file=sys.stderr)
+                if m.get("attempts", 1) > 1:
+                    print(f"paod-run: {m['attempts']} attempts", file=sys.stderr)
+                return code if code >= 0 else 128 - code
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())
