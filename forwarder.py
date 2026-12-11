@@ -611,7 +611,8 @@ class Forwarder:
     async def start(self):
         a = self.a
         conn = aiohttp.TCPConnector(limit=0, keepalive_timeout=a.upstream_keepalive,
-                                    force_close=a.upstream_keepalive <= 0)
+                                    force_close=a.upstream_keepalive <= 0,
+                                    local_addr=(a.upstream_from, 0) if a.upstream_from else None)
         self.sess = aiohttp.ClientSession(connector=conn, auto_decompress=False,
                                           timeout=aiohttp.ClientTimeout(total=None, sock_connect=30, sock_read=None),
                                           skip_auto_headers=("User-Agent", "Accept", "Accept-Encoding", "Content-Type"))
@@ -639,6 +640,9 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--listen", default="127.0.0.1:8262")
     ap.add_argument("--upstream", default="127.0.0.1:8261", help="engine host:port (plain HTTP)")
+    ap.add_argument("--upstream-from", default="",
+                    help="local address the connections to the engine come from, e.g. 127.0.0.2: with the daemon's port "
+                         "redirect (paodd.py --service PORT:PORT:...) the kernel rule leaves connections from it alone")
     ap.add_argument("--tier", default="interactive", choices=["interactive", "server", "custom"])
     ap.add_argument("--extra-tier", default="", help="comma list of more tiers to track (own shm file <shm>.<tier>)")
     ap.add_argument("--ttft-limit", type=float, default=0.5, help="custom tier, seconds")

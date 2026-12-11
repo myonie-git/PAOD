@@ -46,14 +46,15 @@ Root installs PAOD once for the whole node; services and training jobs then star
 ```
 make -C core                                                          # needs only gcc
 echo "$PWD/core/build/libpaod_host.so" >> /etc/ld.so.preload           # as root: every process gets the gate
-python3 core/paodd.py --gpu 0 --service 8000:8001:interactive:0 --clean-cpu 0=auto &   # as root
+python3 core/paodd.py --gpu 0 --service 8000:8000:interactive:0 --clean-cpu 0=auto &   # as root
 
-vllm serve MODEL --port 8001                                          # unchanged; clients use port 8000
+vllm serve MODEL --port 8000                                          # unchanged; clients keep using port 8000
 core/paod-run --gpu 0 -- python my_benchmark.py                       # a burst test, queued for card 0
 core/paod-run --status
 ```
 
-Without root, start the service with `core/paod-run --host -- vllm serve ...` instead (see the [guide](docs/guide.md)).
+Giving the service's port twice (`8000:8000`) makes the daemon redirect new connections to that port through its
+forwarder, so neither the service nor its clients change. Without root, see the [guide](docs/guide.md).
 
 Tests that time their trials with CUDA events need no change. To ask for windows explicitly:
 

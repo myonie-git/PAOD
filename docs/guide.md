@@ -95,6 +95,35 @@ if w.clean:                                        # the whole window was exclus
 res = paod.run_trials(trial, n=100)                # windows planned for you; readings from unclean windows are redone
 ```
 
+## Clients and ports
+
+The forwarder has to see every request of a service: it is what tells the arbiter how long the service may be held.
+`--service L:U:TIER:GPU` puts the forwarder on port L in front of the engine on port U. There are three ways to get
+the clients' requests to it:
+
+| | How | What changes | Root |
+|---|---|---|---|
+| Engine on an internal port | `--service 8000:8001:...`, engine started with `--host 127.0.0.1 --port 8001` | the engine's start command | no |
+| Clients on a new port | `--service 8100:8000:...`, clients told to use 8100 | every client; clients left on 8000 are not protected | no |
+| Redirect | `--service 8000:8000:...` | nothing | yes |
+
+With the same port twice, the daemon gives the forwarder a free port of its own and adds kernel rules (iptables,
+nat table, in a chain `PAOD-<daemon pid>` jumped to from PREROUTING and OUTPUT). Every new TCP connection to port
+8000 on this host, from this host or from elsewhere, goes to the forwarder. The forwarder's own connections to the
+engine come from 127.0.0.2 and are left alone. Connections to port 8000 on other hosts are not touched.
+
+- While a forwarder is down, its rule is taken out, so clients reach the engine directly, unprotected, until the
+  restarted forwarder listens again.
+- The rules are removed when the daemon stops. A daemon killed without a chance to clean up leaves its rules behind,
+  and clients would then be sent to a port nobody listens on. A new daemon removes such rules when it starts, and
+  `paodd.py --clear-redirects` removes them at once. Under systemd, use `ExecStopPost=python3 core/paodd.py
+  --clear-redirects`.
+- Connections that were open before the rule existed keep going to the engine directly until the client reconnects.
+  Start the daemon before the clients, or let them reconnect.
+- IPv4 only. If the engine runs in a container with a published port, the redirect comes first and the container's
+  own rules still apply to the forwarder's connection.
+- The forwarder runs with the daemon's `--python`, which needs `aiohttp`.
+
 ## Policies
 
 `paodd.py --policy` chooses a named set of rules. Flags given explicitly with `--arbiter-arg` and `--forwarder-arg`

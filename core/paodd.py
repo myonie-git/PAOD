@@ -21,6 +21,11 @@ each process under the caller's identity; see --device-group for card admission)
 
   --gpu INDEX|UUID            managed card (repeat). INDEX is nvidia-smi's (PCI order).
   --service L:U:TIER:GPU      relay port L to the engine's port U; TIER interactive|server; GPU as above.
+                              L = U (as root): the engine keeps its port and clients keep using it. New connections
+                              to that port on this host are redirected by the kernel (iptables) to the forwarder, which
+                              takes a port of its own; while the forwarder is down they go straight to the engine.
+                              Removed when the daemon stops; paodd.py --clear-redirects removes those of a daemon that
+                              was killed.
                               The tier can be changed while everything runs: paod-run --set-tier TIER
                               GPU=0+1+2+3: a service that spans those cards (tensor parallel, one worker process
                               per card). The cards share one gate (the first card's block): one closing stops all
@@ -121,6 +126,7 @@ import argparse
 import json
 import mmap
 import os
+import shutil
 import signal
 import socket
 import struct
@@ -156,6 +162,100 @@ POLICIES = {
     "experimental": {"arbiter": ["--slack-fraction", "1.0", "--credit-borrow", "--step-duty", "--max-window-us", "60000"],
                      "forwarder": ["--latency-bank", "--net-gaps"], "auto_window": True, "clean_cpu_per_window": True},
 }
+
+
+REDIR_FROM = "127.0.0.2"     # the source address of the forwarders' connections to their engines (never redirected)
+
+
+class PortRedirect:
+    """--service PORT:PORT:...: the engine keeps its port and the clients keep using it. New TCP connections to PORT on
+    this host are redirected by the kernel (iptables nat, REDIRECT) to the forwarder's own port; the forwarder reaches
+    the engine from REDIR_FROM, which the rule leaves alone. Rules live in a chain of this daemon (PAOD-<pid>), jumped
+    to from PREROUTING (remote clients) and OUTPUT (clients on this host); chains of daemons that no longer run are
+    removed at start. Connections opened before a rule exists keep going straight to the engine until they reconnect.
+    Needs root and the iptables tool."""
+
+    def __init__(self):
+        self.chain = f"PAOD-{os.getpid()}"
+        self.on_ports = {}
+        if not shutil.which("iptables"):
+            sys.exit("--service PORT:PORT needs the iptables tool")
+        self.gc()
+        self.ipt("-N", self.chain)
+        for hook in ("PREROUTING", "OUTPUT"):
+            self.ipt("-I", hook, "1", "-j", self.chain)
+
+    @staticmethod
+    def ipt(*args, check=True):
+        r = subprocess.run(["iptables", "-w", "-t", "nat", *args], capture_output=True, text=True)
+        if check and r.returncode != 0:
+            raise RuntimeError(f"iptables {' '.join(args)}: {r.stderr.strip()}")
+        return r
+
+    @classmethod
+    def gc(cls):
+        """Remove the chains of daemons that are gone (they did not get to remove their own)."""
+        out = cls.ipt("-S", check=False).stdout
+        for line in out.splitlines():
+            if line.startswith("-N PAOD-"):
+                ch = line.split()[1]
+                pid = int(ch.split("-")[1]) if ch.split("-")[1].isdigit() else 0
+                try:
+                    os.kill(pid, 0)
+                    alive = pid > 0
+                except ProcessLookupError:
+                    alive = False
+                except PermissionError:
+                    alive = True
+                if not alive:
+                    cls.drop_chain(ch)
+                    log(f"removed the port redirects of a daemon that is gone ({ch})")
+
+    @classmethod
+    def drop_chain(cls, ch):
+        for hook in ("PREROUTING", "OUTPUT"):
+            while cls.ipt("-D", hook, "-j", ch, check=False).returncode == 0:
+                pass
+        cls.ipt("-F", ch, check=False)
+        cls.ipt("-X", ch, check=False)
+
+    def spec(self, port, internal):
+        m = ["-p", "tcp", "--dport", str(port), "-m", "addrtype", "--dst-type", "LOCAL"]
+        return [m + ["-s", REDIR_FROM, "-j", "RETURN"], m + ["-j", "REDIRECT", "--to-ports", str(internal)]]
+
+    def on(self, port, internal):
+        if port in self.on_ports:
+            return
+        for r in self.spec(port, internal):
+            self.ipt("-A", self.chain, *r)
+        self.on_ports[port] = internal
+        log(f"port {port}: new connections go through the forwarder on port {internal}")
+
+    def off(self, port):
+        internal = self.on_ports.pop(port, None)
+        if internal is None:
+            return
+        for r in self.spec(port, internal):
+            self.ipt("-D", self.chain, *r, check=False)
+        log(f"port {port}: redirect off, connections go straight to the engine")
+
+    def close(self):
+        self.drop_chain(self.chain)
+        self.on_ports.clear()
+
+
+def port_open(port, host="127.0.0.1"):
+    try:
+        with socket.create_connection((host, port), timeout=0.3):
+            return True
+    except OSError:
+        return False
+
+
+def free_port():
+    with socket.socket() as t:
+        t.bind(("0.0.0.0", 0))
+        return t.getsockname()[1]
 
 
 def log(*a):
@@ -325,8 +425,13 @@ class Daemon:
             extra = [t for t in STD_TIERS if t != tier] if tier in STD_TIERS else []
             self.gpus[u].update(slack=slack, tier=tier,
                                 slack_by_tier=dict({tier: slack}, **{t: f"{slack}.{t}" for t in extra}))
+            redirect = int(l) == int(up)
+            if redirect and os.geteuid() != 0:
+                sys.exit(f"--service {l}:{up}:...: keeping the engine's port (a redirect) needs the daemon to run as root")
             self.services.append({"listen": int(l), "upstream": int(up), "tier": tier, "extra": extra, "gpu": u,
-                                  "slack": slack})
+                                  "slack": slack, "redirect": redirect,
+                                  "fwd_port": free_port() if redirect else int(l)})
+        self.redir = PortRedirect() if any(s["redirect"] for s in self.services) else None
         self.t_start = time.time()
         self.lenders = {}                       # card (or engine port) -> lending state (--kv-lend, --train-lend)
         gate_dir = os.environ.get("PAOD_DIR", "/dev/shm/paod-gate")
@@ -501,12 +606,31 @@ class Daemon:
         self.spawn_child("arbiter", self.arbiter_cmd(), env)
         for s in self.services:
             fwd = self.a.forwarder or os.path.join(os.path.dirname(HERE), "forwarder.py")
-            cmd = [self.a.python, fwd, "--listen", f"{self.a.listen_host}:{s['listen']}", "--upstream", f"127.0.0.1:{s['upstream']}",
+            host = "0.0.0.0" if s["redirect"] else self.a.listen_host    # redirected remote clients arrive on any address
+            cmd = [self.a.python, fwd, "--listen", f"{host}:{s['fwd_port']}", "--upstream", f"127.0.0.1:{s['upstream']}",
                    "--tier", s["tier"], "--shm", s["slack"], "--log-dir", os.path.join(self.run_dir, f"fwd-{s['listen']}")]
+            if s["redirect"]:
+                cmd += ["--upstream-from", REDIR_FROM]
             if s["extra"]:
                 cmd += ["--extra-tier", ",".join(s["extra"])]
             cmd += POLICIES[self.a.policy]["forwarder"] + self.a.forwarder_arg
             self.spawn_child(f"forwarder-{s['listen']}", cmd, env)
+        self.redirect_when_ready(wait_s=20)
+
+    def redirect_when_ready(self, wait_s=0.0):
+        """Turn on the redirect of every redirected service whose forwarder listens (waiting up to wait_s for them)."""
+        if not self.redir:
+            return
+        t_end = time.time() + wait_s
+        while True:
+            pending = [s for s in self.services if s["redirect"] and s["listen"] not in self.redir.on_ports]
+            for s in pending:
+                if port_open(s["fwd_port"]):
+                    self.redir.on(s["listen"], s["fwd_port"])
+            if not [s for s in self.services if s["redirect"] and s["listen"] not in self.redir.on_ports] \
+                    or time.time() >= t_end:
+                return
+            time.sleep(0.2)
 
     def spawn_child(self, name, cmd, env):
         lf = open(os.path.join(self.run_dir, name + ".log"), "a")
@@ -521,11 +645,16 @@ class Daemon:
             with self.child_lock:
                 for k, (name, p, cmd, env) in enumerate(list(self.children)):
                     if p.poll() is not None and not self.stopping:
+                        if self.redir and name.startswith("forwarder-"):
+                            # let the clients reach the engine directly until the new forwarder listens
+                            self.redir.off(int(name.split("-", 1)[1]))
                         log(f"{name} exited with {p.returncode}; restarting")
                         lf = open(os.path.join(self.run_dir, name + ".log"), "a")
                         q = subprocess.Popen(cmd, stdout=lf, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, env=env,
                                              start_new_session=True, **self.ident)
                         self.children[k] = (name, q, cmd, env)
+            if self.redir and not self.stopping:
+                self.redirect_when_ready()
 
     def set_tier(self, req):
         """Change the latency tier the arbiter protects on one card: point the arbiter at that tier's slack file
@@ -676,6 +805,10 @@ class Daemon:
                 "free_blocks": x.get("free_blocks"), "lent_blocks": x.get("lent_blocks"), "reserve_blocks": x.get("reserve_blocks"),
                 "lendable_mib": (x.get("lendable_bytes") or 0) >> 20, "reclaims": x.get("reclaim_seq"),
                 "borrowers": sorted(L["borrowers"])}
+        for sv in self.services:
+            st.setdefault("services", []).append({
+                "port": sv["listen"], "engine_port": sv["upstream"], "forwarder_port": sv["fwd_port"], "tier": sv["tier"],
+                "redirect": None if not sv["redirect"] else ("on" if sv["listen"] in self.redir.on_ports else "off")})
         return st
 
     # ---- lending (--kv-lend)
@@ -1329,6 +1462,9 @@ class Daemon:
 
     def stop(self):
         self.stopping = True
+        if self.redir:
+            self.redir.close()
+            log("port redirects removed")
         with self.clock_mu:
             for gi in self.gpus.values():
                 if gi["clock"] is not None:
@@ -1354,6 +1490,9 @@ class Daemon:
 
 
 def main():
+    if sys.argv[1:] == ["--clear-redirects"]:
+        PortRedirect.gc()                       # the chains of daemons that no longer run
+        sys.exit(0)
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--gpu", action="append", default=[], required=True)
     ap.add_argument("--service", action="append", default=[])

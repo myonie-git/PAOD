@@ -19,7 +19,8 @@ forwarder per service.
 
 Run: `python forwarder.py --listen 127.0.0.1:8262 --upstream 127.0.0.1:8261 --tier interactive
 --extra-tier server --shm /dev/shm/paod-slack.8261 --log-dir DIR`, then point clients at 8262.
-`python shmread.py /dev/shm/paod-slack.8261 --watch 0.5` prints the block.
+`python shmread.py /dev/shm/paod-slack.8261 --watch 0.5` prints the block. `--upstream-from ADDR` makes the
+connections to the engine come from a fixed local address (the daemon's port redirect leaves 127.0.0.2 alone).
 
 ## Proxy behaviour
 
