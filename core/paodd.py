@@ -37,7 +37,9 @@ each process under the caller's identity; see --device-group for card admission)
                               only way onto the card
   --run-as USER               (root) the arbiter, the forwarder and nvidia-smi run as this account, with the
                               device group; the root process itself only starts and ends processes
-  --reserved-cgroup PATH      cgroup whose cpuset is the reserved core; guests enter it for their timed section
+  --reserved-cgroup PATH      cgroup whose cpuset is the reserved core; guests enter it for their timed section. If it
+                              is a threaded cgroup, only the timing thread enters it; the other threads of the guest stay
+  --prep-cgroup PATH          in its threaded sibling PATH on the ordinary cores, where the daemon starts guests
   --no-keep-awake             by default, while a guest job runs on a card that has a reserved core, that core is kept
                               awake with an idle-priority spin loop (build/paod-awake; needs no privileges); this turns it off
   --run-dir DIR               socket, logs (default /dev/shm/paodd-<uid>)
@@ -1132,6 +1134,8 @@ class Daemon:
                 env.setdefault("PAOD_BUBBLE_FALLBACK_MS", f"{self.a.bubble_fallback_ms:g}")
             if self.a.reserved_cgroup:
                 env["PAOD_RESERVED_CGROUP"] = self.a.reserved_cgroup
+            if self.a.prep_cgroup:
+                env["PAOD_PREP_CGROUP"] = self.a.prep_cgroup
             cpus = self.prep
             timeout = req.get("timeout_s") or self.a.guest_timeout
             for x in gis:
@@ -1207,6 +1211,12 @@ class Daemon:
                 t0 = time.time()
                 p = subprocess.Popen(argv, cwd=req.get("cwd") or "/", env=env, stdin=fds[0], stdout=fds[1], stderr=fds[2],
                                      start_new_session=True, **kw)
+                if self.a.prep_cgroup:                    # a threaded subtree: the guest starts on the ordinary cores
+                    try:
+                        with open(os.path.join(self.a.prep_cgroup, "cgroup.procs"), "w") as f:
+                            f.write(f"{p.pid}\n")
+                    except OSError as e:
+                        log(f"job {jid}: cannot move it into {self.a.prep_cgroup}: {e}")
                 if cpus:                                  # threads created later inherit it
                     try:
                         os.sched_setaffinity(p.pid, cpus)
@@ -1358,6 +1368,8 @@ def main():
     ap.add_argument("--run-as", help="(root) account that runs the arbiter, the forwarder and nvidia-smi; default $SUDO_USER")
     ap.add_argument("--reserved-cgroup", help="cgroup of the reserved core(s); a guest moves itself there for its timed "
                                               "section (the daemon must have been started inside the delegated subtree)")
+    ap.add_argument("--prep-cgroup", help="with a threaded --reserved-cgroup: its threaded sibling on the ordinary cores. "
+                                          "Guests start there, and only their timing thread enters the reserved cgroup")
     ap.add_argument("--no-keep-awake", dest="keep_awake", action="store_false",
                     help="do not keep a card's reserved core awake while a guest job runs there. By default an idle-priority "
                          "spin loop (paod-awake) runs on that core for the length of the job: without it a governor such as "

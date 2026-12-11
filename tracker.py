@@ -46,6 +46,17 @@ BIND_NONE, BIND_TTFT, BIND_TPOT, BIND_ARRIVAL, BIND_NONSTREAM, BIND_CAP, BIND_CO
 BIND_NAMES = ["none", "ttft", "tpot", "arrival", "nonstream", "cap", "cold", "p99", "capacity"]
 
 
+FEW = 20                    # below this many samples a "p99" is the slowest sample (p99_or_max)
+
+
+def p99_or_max(sorted_xs):
+    """The p99 of a sorted list, or its largest value while it has fewer than FEW samples: with a handful of requests
+    an interpolated p99 says little, and the guards that read it would otherwise have to wait for enough of them."""
+    if not sorted_xs:
+        return None
+    return sorted_xs[-1] if len(sorted_xs) < FEW else pctl(sorted_xs, 99)
+
+
 def pctl(sorted_xs, q):
     """Linear-interpolated percentile of an already sorted list (numpy default), q in [0, 100]."""
     if not sorted_xs:
@@ -189,9 +200,9 @@ class Estimates:
         tpw = self.tpot.sorted_values(now, strict_window=True)
         rt = self.ttft_real.sorted_values(now, strict_window=True)
         rp = self.tpot_real.sorted_values(now, strict_window=True)
-        self.real = {"ttft_p99": pctl(rt, 99), "n_ttft": len(rt), "tpot_p99": pctl(rp, 99), "n_tpot": len(rp)}
-        self.pub = {"ttft_p50": pctl(ttw, 50), "ttft_p99": pctl(ttw, 99), "n_ttft": len(ttw),
-                    "tpot_p50": pctl(tpw, 50), "tpot_p99": pctl(tpw, 99), "n_tpot": len(tpw),
+        self.real = {"ttft_p99": p99_or_max(rt), "n_ttft": len(rt), "tpot_p99": p99_or_max(rp), "n_tpot": len(rp)}
+        self.pub = {"ttft_p50": pctl(ttw, 50), "ttft_p99": p99_or_max(ttw), "n_ttft": len(ttw),
+                    "tpot_p50": pctl(tpw, 50), "tpot_p99": p99_or_max(tpw), "n_tpot": len(tpw),
                     "gap_q": self.g, "ttft_res": self.ttft_res}
 
     def reserve(self, plen):

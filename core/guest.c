@@ -9,6 +9,7 @@
  * PAOD_RESERVED_CGROUP (cgroup of the reserved core), PAOD_GUEST_NOSYNC=1, PAOD_DEBUG=1.
  */
 #define PD_RAW_CLOCK                /* this library defines clock_gettime (segmented mode): see pd_now */
+#include <sys/syscall.h>
 #include "pd_common.h"
 
 #include <dirent.h>
@@ -69,12 +70,18 @@ static uint64_t g_spin_ns;
 static struct paod_stats g_stats;
 static pid_t g_pid;
 static int g_cgroup_done;
+static int g_cg_threaded = -1;       /* $PAOD_RESERVED_CGROUP is a threaded cgroup: threads, not the process, move */
+static __thread int t_in_reserved;   /* (threaded) this thread is in the reserved cgroup now */
 static int g_clean_cpu = -2;         /* -2 uninitialized, -1 none, >=0 reserved core for exclusive windows */
 static cpu_set_t g_prep_cpuset;
 static int g_has_prep_cpuset;
 
-/* $PAOD_CLEAN_CPU names the core reserved for timed sections on this card (the daemon sets it); the process also
- * enters $PAOD_RESERVED_CGROUP once. Two ways to use the core:
+/* $PAOD_CLEAN_CPU names the core reserved for timed sections on this card (the daemon sets it). $PAOD_RESERVED_CGROUP,
+ * when root has set one up, is the cgroup whose cpuset partition holds that core: only its members may run there.
+ * If it is a domain cgroup, the whole process enters it once, so all its threads (the framework's helpers as well)
+ * then share the reserved core. If it is a threaded cgroup (cgroup.type "threaded", next to a threaded sibling on the
+ * ordinary cores, $PAOD_PREP_CGROUP, in which the daemon starts guests), only the timing thread enters it, by its
+ * thread id, and the other threads stay on the ordinary cores. Two ways to use the core:
  *   default: the thread that asks for the first window moves there and stays; it waits for grants and runs
  *            its trials on that core, away from the preparation cores;
  *   PAOD_CLEAN_CPU_PER_WINDOW=1 (daemon --policy experimental): the thread is on the core only while it
@@ -92,11 +99,52 @@ static int clean_per_window(void)
     return g_clean_per_window;
 }
 
+static int cg_write(const char *dir, const char *file, long id)
+{
+    char path[320], buf[32];
+    snprintf(path, sizeof path, "%s/%s", dir, file);
+    int fd = open(path, O_WRONLY | O_CLOEXEC);
+    int n = snprintf(buf, sizeof buf, "%ld\n", id);
+    int ok = fd >= 0 && write(fd, buf, (size_t)n) == n;
+    int e = errno;
+    if (fd >= 0)
+        close(fd);
+    errno = e;
+    return ok ? 0 : -1;
+}
+
 static void enter_clean_cpu(void)
 {
-    if (!g_cgroup_done) {
+    const char *rcg = getenv("PAOD_RESERVED_CGROUP");
+    if (g_cg_threaded < 0) {
+        g_cg_threaded = 0;
+        if (rcg && *rcg) {
+            char path[320], type[32] = "";
+            snprintf(path, sizeof path, "%s/cgroup.type", rcg);
+            int fd = open(path, O_RDONLY | O_CLOEXEC);
+            if (fd >= 0) {
+                ssize_t k = read(fd, type, sizeof type - 1);
+                if (k > 0)
+                    type[k] = 0;
+                close(fd);
+            }
+            g_cg_threaded = !strncmp(type, "threaded", 8);
+        }
+    }
+    if (g_cg_threaded && !t_in_reserved) {
+        const long tid = (long)syscall(SYS_gettid);
+        if (cg_write(rcg, "cgroup.threads", tid) != 0) {
+            pd_log("cannot move thread %ld into the reserved cgroup %s: %s", tid, rcg, strerror(errno));
+        } else {
+            static int logged;
+            t_in_reserved = 1;
+            if (!logged++)
+                pd_log("timing thread %ld moved into the reserved cgroup %s (threaded: the other threads stay)", tid, rcg);
+        }
+    }
+    if (!g_cgroup_done && !g_cg_threaded) {
         g_cgroup_done = 1;
-        const char *cg = getenv("PAOD_RESERVED_CGROUP");
+        const char *cg = rcg;
         if (cg && *cg) {
             char path[320], buf[32];
             snprintf(path, sizeof path, "%s/cgroup.procs", cg);
@@ -135,6 +183,13 @@ static void enter_clean_cpu(void)
 
 static void leave_clean_cpu(void)
 {
+    if (g_cg_threaded > 0 && t_in_reserved) {
+        /* per-window use: the thread goes back to the ordinary cores (first the cgroup, then the affinity, which the
+         * reserved cgroup's cpuset would not allow) */
+        const char *pcg = getenv("PAOD_PREP_CGROUP");
+        if (pcg && *pcg && cg_write(pcg, "cgroup.threads", (long)syscall(SYS_gettid)) == 0)
+            t_in_reserved = 0;
+    }
     if (g_clean_cpu >= 0 && g_has_prep_cpuset)
         sched_setaffinity(0, sizeof g_prep_cpuset, &g_prep_cpuset);
 }

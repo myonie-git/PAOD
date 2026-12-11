@@ -374,9 +374,9 @@ class Forwarder:
             ok = self.est.ttft_res is None or need <= max(s["arrival_headroom"], 0.0)
         else:
             p = self.est.pub
-            near = ((p.get("tpot_p99") is not None and p.get("n_tpot", 0) >= 20
+            near = ((p.get("tpot_p99") is not None and p.get("n_tpot", 0) >= 1
                      and p["tpot_p99"] > a.background_guard * tr.L_tpot)
-                    or (p.get("ttft_p99") is not None and p.get("n_ttft", 0) >= 20
+                    or (p.get("ttft_p99") is not None and p.get("n_ttft", 0) >= 1
                         and p["ttft_p99"] > a.background_guard * tr.L_ttft))
             ok = not near and s["hold"] >= need * a.background_safety + 0.005
         if not ok:
@@ -455,8 +455,9 @@ class Forwarder:
             if a.backstop > 0:
                 # the estimates behind the hold have failed if what the clients really got is this close to a limit
                 rl = self.est.real
-                if ((rl.get("tpot_p99") is not None and rl["n_tpot"] >= 20 and rl["tpot_p99"] > a.backstop * tr.L_tpot)
-                        or (rl.get("ttft_p99") is not None and rl["n_ttft"] >= 20
+                # (with fewer than 20 requests seen, the p99 figures are the slowest request: tracker.p99_or_max)
+                if ((rl.get("tpot_p99") is not None and rl["n_tpot"] >= 1 and rl["tpot_p99"] > a.backstop * tr.L_tpot)
+                        or (rl.get("ttft_p99") is not None and rl["n_ttft"] >= 1
                             and rl["ttft_p99"] > a.backstop * tr.L_ttft)):
                     s["hold"] = s["hold_maxtok"] = s["credit_hold"] = 0.0
                     s["bind"] = T.BIND_P99

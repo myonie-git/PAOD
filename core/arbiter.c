@@ -51,6 +51,9 @@
  *   --slack-fraction F  with a slack file: use at most this share of the slack the forwarder reports (0.7).
  *                       The forwarder's figure rests on estimates; using all of it leaves requests exactly at
  *                       their limit, and the p99 then lands on either side of it
+ *   --catchup-after-us N  with a slack file: after a window that held the service longer than N (default 100000),
+ *                       no new window until the service has caught up: every request that arrived meanwhile has
+ *                       its first token, and the service has produced a token since the gate opened (0 = off)
  *   --p99-guard F       with a slack file: no window while the service's p99 over the forwarder's rolling
  *                       period (30 s) is above F times its limit, for either latency (0.9; 0 = off). The slack
  *                       figure looks ahead from one moment; this looks at what actually happened
@@ -125,6 +128,7 @@ struct cfg {
     uint64_t kill_overrun;            /* kill a guest that is still on the card this long after its window was taken back */
     int duty_close;                   /* the duty cap counts from closing the gate, and abandoned closings too */
     uint64_t close_at_sync;           /* wait this long for the host's next blocking call before closing */
+    uint64_t catchup_after;           /* --catchup-after-us: a hold longer than this owes the service a catch-up */
     int rv;                           /* a service over several cards: its workers keep step (1 launches, 2 graphs, 0 off) */
 };
 static struct cfg cfg = {
@@ -132,6 +136,7 @@ static struct cfg cfg = {
     .ack_timeout = 100 * MS, .hard_cap = 250 * MS, .margin = 1000 * US, .stale = 50 * MS, .host_spin = 0,
     .credit_min = 12 * MS, .duty = 0.5, .slack_frac = 0.7, .p99_guard = 0.9, .log_dir = NULL, .cpu = -1,
     .pace_lead = 1, .idle = 1, .credit_borrow = 0, .step_duty = 0, .settle = 0, .rv = 1, .confirm = 2 * MS,
+    .catchup_after = 100 * MS,
 };
 
 struct gpu {
@@ -176,6 +181,10 @@ struct gpu {
     void *nvh;                        /* NVML handle of the card, or NULL */
     uint64_t hw_read_ns_max, hw_read_ns_sum, hw_reads;
     uint64_t n_foreign;               /* windows reported with PD_WF_FOREIGN */
+    int catchup;                      /* a long hold is owed a catch-up (--catchup-after-us) */
+    uint64_t catchup_tok0, catchup_since; /* the service's token count when the gate opened; when a guest was first
+                                           * kept waiting for the catch-up (0: not yet) */
+    uint64_t n_catchups, catchup_ns_sum, catchup_ns_max;   /* catch-ups owed, time spent waiting for them */
     uint32_t foreign_pid;             /* the last process found that was in no slot */
     int foreign_nomatch, foreign_off; /* windows in a row in which no listed process existed here; the check gave up */
     FILE *log;
@@ -457,10 +466,29 @@ static struct slack_view slack_look(struct gpu *g, uint64_t now)
     uint64_t age = now > f.publish_mono_ns ? now - f.publish_mono_ns : 0;
     if (age > cfg.stale)
         return v;
+    if (g->catchup) {
+        /* After a long hold the service first works off what queued up meanwhile: the requests that arrived during
+         * the hold have no first token yet, and its next steps are slower than its usual ones. The slack the forwarder
+         * publishes is computed for the usual speed, so a window granted now would add to that backlog. Wait until
+         * no request is waiting for its first token and the service has produced a token since the gate opened (or
+         * has nothing in flight). */
+        if (f.n_waiting > 0 || (f.n_inflight > 0 && f.total_tokens == g->catchup_tok0)) {
+            if (!g->catchup_since)
+                g->catchup_since = now;
+            return v;
+        }
+        g->catchup = 0;
+        const uint64_t dt = g->catchup_since ? now - g->catchup_since : 0;    /* how long a guest was kept waiting */
+        g->catchup_ns_sum += dt;
+        if (dt > g->catchup_ns_max)
+            g->catchup_ns_max = dt;
+    }
     if (cfg.p99_guard > 0) {
-        /* feedback: what the service's requests actually got over the last rolling period */
-        if ((f.limit_tpot_us && f.n_tpot_samples >= 20 && (double)f.tpot_p99_us > cfg.p99_guard * (double)f.limit_tpot_us)
-            || (f.limit_ttft_us && f.n_ttft_samples >= 20 && (double)f.ttft_p99_us > cfg.p99_guard * (double)f.limit_ttft_us)) {
+        /* feedback: what the service's requests actually got over the last rolling period. With fewer than 20
+         * requests the forwarder publishes the slowest one as the p99 (tracker.p99_or_max), so the guard works from
+         * the first request on, also at low request rates. */
+        if ((f.limit_tpot_us && f.n_tpot_samples >= 1 && (double)f.tpot_p99_us > cfg.p99_guard * (double)f.limit_tpot_us)
+            || (f.limit_ttft_us && f.n_ttft_samples >= 1 && (double)f.ttft_p99_us > cfg.p99_guard * (double)f.limit_ttft_us)) {
             g->guard_blocks++;
             return v;
         }
@@ -1286,6 +1314,15 @@ static void run_window(struct gpu *g, int gi)
     uint64_t t_open = pd_now();
     if (nh)
         slack_publish_hold(g, t_ack, t_open);          /* before the engine's next token can reach the forwarder */
+    if (nh && cfg.catchup_after && t_open - t_close > cfg.catchup_after && c->policy == PD_POLICY_SLACK) {
+        struct paod_fwd fc;
+        if (slack_raw(g, t_open, &fc) == 0) {
+            g->catchup = 1;
+            g->catchup_tok0 = fc.total_tokens;
+            g->catchup_since = 0;
+            g->n_catchups++;
+        }
+    }
     e.t_rel = t_rel;
     e.t_open = t_open;
     e.submit_delta = delta;
@@ -1329,7 +1366,7 @@ static void run_window(struct gpu *g, int gi)
         /* Held evenly for a share d of the time, every request's per-token latency grows by 1/(1-d): the share that
          * brings the service's own p99 to the target, and no more. (No figure yet: the fixed cap.) */
         struct paod_fwd f;
-        if (slack_raw(g, t_open, &f) == 0 && f.limit_tpot_us && f.n_tpot_samples >= 20 && f.tpot_p99_us) {
+        if (slack_raw(g, t_open, &f) == 0 && f.limit_tpot_us && f.n_tpot_samples >= 1 && f.tpot_p99_us) {
             double d = 1.0 - (double)f.tpot_p99_us / (cfg.p99_guard * (double)f.limit_tpot_us);
             if (d < 0.02)
                 d = 0.02;                          /* at the target or over it: the guard refuses anyway */
@@ -1537,6 +1574,10 @@ static void *gpu_main(void *arg)
         msg("%s: reading the card state took %.2f ms on average, %.2f ms at most (%llu reads)", g->uuid,
             g->hw_reads ? (double)g->hw_read_ns_sum / 1e6 / (double)g->hw_reads : 0.0, (double)g->hw_read_ns_max / 1e6,
             (unsigned long long)g->hw_reads);
+    if (g->n_catchups)
+        msg("%s: %llu long holds were followed by a catch-up of the service; guests waited for it %.1f ms on average, "
+            "%.1f ms at most", g->uuid, (unsigned long long)g->n_catchups,
+            (double)g->catchup_ns_sum / 1e6 / (double)g->n_catchups, (double)g->catchup_ns_max / 1e6);
     if (g->n_foreign)
         msg("%s: %llu windows reported a process that did not come through the gate (the last one: pid %u)", g->uuid,
             (unsigned long long)g->n_foreign, g->foreign_pid);
@@ -1626,6 +1667,9 @@ int main(int argc, char **argv)
         } else if (!strcmp(a, "--slack-fraction")) {
             NEED();
             cfg.slack_frac = atof(v);
+        } else if (!strcmp(a, "--catchup-after-us")) {
+            NEED();
+            cfg.catchup_after = strtoull(v, NULL, 10) * US;
         } else if (!strcmp(a, "--p99-guard")) {
             NEED();
             cfg.p99_guard = atof(v);
