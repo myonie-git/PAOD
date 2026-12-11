@@ -26,7 +26,10 @@ each process under the caller's identity; see --device-group for card admission)
                               per card). The cards share one gate (the first card's block): one closing stops all
                               workers, and a window is given to one waiting guest on each card at the same time.
                               Each card keeps its own queue of guests and its own reserved core.
-  --clean-cpu GPU=CPUS|auto   reserved core for timed sections on that card ("48,112" = both hyperthreads)
+  --clean-cpu GPU=CPUS|auto   reserved core for timed sections on that card ("48,112" = both hyperthreads). auto: the
+                              last physical core of the card's NUMA node that is free; the node's cores are timed first
+                              and one more than 15 % slower than the median is skipped (--no-core-check: not timed;
+                              --slow-cpus LIST, --cpus-in-use LIST: never picked)
   --guests-per-gpu N          guest commands admitted at once per card (default 1)
   --guest-timeout S           default time limit of a guest command (default 900)
   --device-group NAME|GID     (root) processes started through the daemon get this supplementary group;
@@ -180,8 +183,44 @@ def cpus_of(spec):
     return out
 
 
-def auto_clean_cpu(bus, taken=()):
-    """The last physical core (all its hyperthreads) of the card's NUMA node that is not in `taken`."""
+def core_time(cpu, reps=3, n=1000000):
+    """Seconds a fixed integer loop takes on `cpu` (the median of `reps`), timed in a child process pinned there, so that
+    the daemon's own affinity is left alone. None if the core cannot be used. The loop runs about 40 ms, longer than
+    the scheduler's slice, so that a core shared with a busy process shows up as slow."""
+    r, w = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        try:
+            os.close(r)
+            os.sched_setaffinity(0, {cpu})
+            ts = []
+            for _ in range(reps):
+                t0 = time.perf_counter()
+                x = 0
+                for i in range(n):
+                    x += i & 7
+                ts.append(time.perf_counter() - t0)
+            os.write(w, repr(sorted(ts)[len(ts) // 2]).encode())
+        finally:
+            os._exit(0)
+    os.close(w)
+    data = os.read(r, 64)
+    os.close(r)
+    os.waitpid(pid, 0)
+    try:
+        return float(data)
+    except ValueError:
+        return None
+
+
+_core_times = {}
+
+
+def auto_clean_cpu(bus, taken=(), slow=(), check=True):
+    """The last physical core (all its hyperthreads) of the card's NUMA node that is not in `taken` or `slow`.
+    With `check`, every physical core of the node is timed once (core_time) and a core more than 15 % slower than the
+    node's median is not picked: a core that runs slower than its peers (a lower clock limit, a firmware setting, a
+    neighbour that keeps it busy) makes every CPU-bound trial on it slower too."""
     dom = bus[-12:].lower()
     try:
         node = int(open(f"/sys/bus/pci/devices/{dom}/numa_node").read())
@@ -190,10 +229,27 @@ def auto_clean_cpu(bus, taken=()):
     if node < 0:
         node = 0
     cpus = sorted(cpus_of(open(f"/sys/devices/system/node/node{node}/cpulist").read().strip()))
-    for c in reversed(cpus):
+    cores, seen = [], set()
+    for c in cpus:
         sib = sorted(cpus_of(open(f"/sys/devices/system/cpu/cpu{c}/topology/thread_siblings_list").read().strip()))
-        if not set(sib) & set(taken):
-            return sib
+        if sib[0] not in seen:
+            seen.add(sib[0])
+            cores.append(sib)
+    med = None
+    if check:
+        for sib in cores:
+            if sib[0] not in _core_times:
+                _core_times[sib[0]] = core_time(sib[0])
+        ts = sorted(t for t in (_core_times.get(sib[0]) for sib in cores) if t)
+        med = ts[len(ts) // 2] if ts else None
+    for sib in reversed(cores):
+        if set(sib) & (set(taken) | set(slow)):
+            continue
+        t = _core_times.get(sib[0]) if med else None
+        if t and t > 1.15 * med:
+            log(f"core {sib} not picked: its test loop took {t * 1e3:.1f} ms, the node's median {med * 1e3:.1f} ms")
+            continue
+        return sib
     return []
 
 
@@ -247,7 +303,8 @@ class Daemon:
             g, spec = c.split("=")
             if spec == "auto":
                 u = self.uuid_of(g)
-                self.gpus[u]["clean"] = auto_clean_cpu(self.gpus[u]["bus"], self.reserved)
+                self.gpus[u]["clean"] = auto_clean_cpu(self.gpus[u]["bus"], self.reserved, cpus_of(a.slow_cpus),
+                                                       check=not a.no_core_check)
                 self.reserved.update(self.gpus[u]["clean"])
         all_cpus = os.sched_getaffinity(0)
         self.prep = sorted(all_cpus - self.reserved)
@@ -1292,6 +1349,9 @@ def main():
     ap.add_argument("--service", action="append", default=[])
     ap.add_argument("--clean-cpu", action="append", default=[])
     ap.add_argument("--cpus-in-use", default="", help="CPUs that must not be picked by --clean-cpu GPU=auto, e.g. 63,127")
+    ap.add_argument("--slow-cpus", default="", help="CPUs known to be slow: never picked by --clean-cpu GPU=auto")
+    ap.add_argument("--no-core-check", action="store_true",
+                    help="--clean-cpu GPU=auto: do not time the node's cores before picking one")
     ap.add_argument("--guests-per-gpu", type=int, default=1)
     ap.add_argument("--guest-timeout", type=float, default=900)
     ap.add_argument("--device-group", help="group name or numeric gid added to every process started through the daemon")
