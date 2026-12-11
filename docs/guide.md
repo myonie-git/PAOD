@@ -108,6 +108,12 @@ still win. The rules in use are written to `<run-dir>/policy.json`.
 
 Other useful options:
 - Arbiter `--kill-overrun-us N`: end a test still on the card N µs after its window was taken back.
+- Arbiter `--catchup-after-us N` (default 100000): after a window that held the service longer than N µs, the
+  next window waits until the service has caught up. Every request that arrived meanwhile must have its first
+  token, and the service must have produced a token since the gate reopened. `0` turns this off.
+- Daemon `--clean-cpu GPU=auto`: before picking a reserved core, the daemon times every core of the card's NUMA
+  node, and skips a core more than 15 % slower than the median. `--no-core-check` turns the timing off;
+  `--slow-cpus LIST` names cores never to pick.
 - Arbiter `--no-foreign-check`: see the limitations below.
 - Daemon `--lock-clocks MHZ`: needs `clockd.py`.
 - Daemon `--kv-lend` and `--train-lend`: memory lending.
@@ -152,17 +158,34 @@ each process under the caller's identity. Three settings need the administrator:
   `--device-group`. Only processes started through the daemon can then open the card. Start `clockd.py` before
   restricting the node, because NVIDIA tools run as root reset device-node permissions.
 - **Reserved cores.** Timing threads run on reserved CPU cores (`--clean-cpu`). To keep other processes off those
-  cores, create a cgroup v2 cpuset partition for them (Linux 6.7 or newer for remote partitions) and pass it with
-  `--reserved-cgroup`. Pinning those cores to their base frequency makes CPU-bound trials independent of the
-  machine's load.
+  cores, give them a cgroup v2 cpuset partition (Linux 6.7 or newer for remote partitions). The best layout is a
+  threaded subtree, because then only the timing thread runs on the reserved core and the test's other threads
+  (framework helpers, data loading) stay on the ordinary cores. In the commands below, `C` is the subtree and the
+  reserved cores are 16 and 36:
+
+  ```
+  echo +cpuset > /sys/fs/cgroup/cgroup.subtree_control; mkdir C; echo +cpuset > C/cgroup.subtree_control
+  cat /sys/fs/cgroup/cpuset.cpus.effective > C/cpuset.cpus; echo 16,36 > C/cpuset.cpus.exclusive
+  mkdir C/prep C/reserved; echo threaded > C/prep/cgroup.type; echo threaded > C/reserved/cgroup.type
+  echo 0-15,17-35,37-39 > C/prep/cpuset.cpus                     # must not overlap the reserved cores
+  echo 16,36 > C/reserved/cpuset.cpus; echo 16,36 > C/reserved/cpuset.cpus.exclusive
+  echo root > C/reserved/cpuset.cpus.partition                    # check that it reads "root", not "root invalid"
+  chown USER C C/cgroup.procs C/cgroup.threads C/{prep,reserved} C/{prep,reserved}/cgroup.{procs,threads}
+  echo DAEMON_PID > C/cgroup.procs                                # start the daemon inside the subtree
+  ```
+
+  Then run the daemon with `--reserved-cgroup C/reserved --prep-cgroup C/prep`: guests start in `prep`, and their
+  timing thread alone moves into `reserved`. With a plain (domain) cgroup given as `--reserved-cgroup`, the whole
+  test process moves there instead. Pinning the reserved cores to their base frequency makes CPU-bound trials
+  independent of the machine's load.
 - **Clock lock.** Start `sudo python3 core/clockd.py --user USER --gpu N`, then use `paodd.py --lock-clocks MHZ`.
 
 ## Limitations
 
 - **A trial must fit into one window**, at most 60 ms under the standard policy. Longer trials need a larger
-  `--max-window-us`. With long windows taken back to back, the service's backlog can push a request over its
-  limit, and that case is not handled yet. Work that fits no window can run segmented (`PAOD_SEGMENT=1`), but a
-  single kernel longer than a window cannot be cut.
+  `--max-window-us`; after each long window the service catches up before the next one (`--catchup-after-us`).
+  Work that fits no window can run segmented (`PAOD_SEGMENT=1`), but a single kernel longer than a window cannot
+  be cut.
 - **Processes that bypass the gate are detected, not prevented.** The check runs once, right after each window.
   It misses a process that comes and goes within one window. It also counts a process that holds a context
   without running anything. Restrict the device nodes to prevent such processes. In a container with its own
@@ -170,7 +193,7 @@ each process under the caller's identity. Three settings need the administrator:
   windows and logs this. `--no-foreign-check` turns it off from the start.
 - **Clients must go through the forwarder.** Requests sent straight to the engine's port are not protected.
 - **No windows next to a service until the forwarder has seen a few requests.** Before that it cannot estimate a
-  safe hold.
+  safe hold. While it has seen fewer than 20 requests, its tail guards judge by the slowest one.
 - **Trust model.** All users of a node are assumed to cooperate. The shared-memory files of a card are writable by
   the users of that card. A user who wants to interfere can do so, for example by writing those files or by
   holding a card outside the daemon.
@@ -185,5 +208,3 @@ each process under the caller's identity. Three settings need the administrator:
 - **Multi-GPU services.** The workers of a service that spans cards share one gate, and they are stopped at the
   same point of their launch sequence. This assumes that they launch the same sequence, as tensor-parallel
   workers do. Unrelated services that share one gate need `--rendezvous off`.
-- **Not implemented yet.** Moving only the timing thread, not the whole test process, onto the reserved core.
-  Excluding known slow cores when the reserved core is picked automatically.
