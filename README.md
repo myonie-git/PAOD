@@ -5,7 +5,7 @@
   </picture>
 </p>
 
-<h3 align="center">Exclusive GPU time for short tests, on GPUs busy with inference and training</h3>
+<h3 align="center">Burst tests run alone on shared GPUs, while inference and training stay on target</h3>
 
 <p align="center">
   <a href="LICENSE"><img alt="License: Apache 2.0" src="https://img.shields.io/badge/License-Apache_2.0-blue.svg"></a>
@@ -24,14 +24,14 @@
 
 ---
 
-PAOD lets short GPU tests, such as kernel benchmarks, autotuning trials and smoke tests, run on GPUs that are
-already busy with an LLM service or a training job, without hurting that job: the service keeps meeting its latency
-targets, and the training job's steps barely slow down. Each test still gets readings as if it had the GPU to itself.
-Neither the service nor the tests need code changes.
+PAOD lets burst tests, short GPU jobs such as kernel benchmarks, autotuning trials and smoke tests, share GPUs with
+LLM services, training jobs and each other. A test gets the whole GPU while it runs, so its readings are as if it
+had the GPU to itself. The jobs it shares with are not hurt: a service keeps meeting its latency targets, and a
+training job's steps barely slow down. Neither the jobs nor the tests need code changes.
 
-- **Exclusive windows**: PAOD pauses the busy job at the point where its GPU work has drained, and gives the whole
+- **Exclusive windows**: PAOD pauses the long-running job at the point where its GPU work has drained, and gives the whole
   GPU to a test for a few milliseconds.
-- **The busy job keeps its targets**: each window is only as long as the job can spare. For a service, that is the
+- **Long-running jobs keep their targets**: each window is only as long as the job can spare. For a service, that is the
   slack left before any in-flight request would miss its p99 latency limit, and lending stops while the service's
   tail latency or KV-cache use is close to its limits. For a training job, it is the time its ranks wait anyway.
 - **Contained tests**: tests can borrow memory the job is not using, and give it back at once. If a window was not
