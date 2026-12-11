@@ -41,13 +41,19 @@ training job's steps barely slow down. Neither the jobs nor the tests need code 
 
 ## Quick start
 
+Root installs PAOD once for the whole node; services and training jobs then start as always, by anyone:
+
 ```
 make -C core                                                          # needs only gcc
-python3 core/paodd.py --gpu 0 --service 8000:8001:interactive:0 --clean-cpu 0=auto &
-core/paod-run --host -- vllm serve MODEL --port 8001                  # the service; clients use port 8000
-core/paod-run --gpu 0 -- python my_benchmark.py                       # a test, unchanged
+echo "$PWD/core/build/libpaod_host.so" >> /etc/ld.so.preload           # as root: every process gets the gate
+python3 core/paodd.py --gpu 0 --service 8000:8001:interactive:0 --clean-cpu 0=auto &   # as root
+
+vllm serve MODEL --port 8001                                          # unchanged; clients use port 8000
+core/paod-run --gpu 0 -- python my_benchmark.py                       # a burst test, queued for card 0
 core/paod-run --status
 ```
+
+Without root, start the service with `core/paod-run --host -- vllm serve ...` instead (see the [guide](docs/guide.md)).
 
 Tests that time their trials with CUDA events need no change. To ask for windows explicitly:
 
