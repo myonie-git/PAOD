@@ -32,6 +32,10 @@
  *   PAOD_BUBBLE_SHM   name of the job's shared memory (the job's PP_BUBBLE_SHM)
  *   PAOD_BUBBLE_SLOT  place of this card among the job's cards (the job's PP_BUBBLE_CARDS)
  *   PAOD_BUBBLE_FALLBACK_MS, PAOD_BUBBLE_MIN_US (shortest wait worth taking when the caller names none, 300)
+ *   PAOD_KILL_OVERRUN_US   a guest still inside a wait this long after the training took the card back ends itself
+ *                          (SIGKILL; the daemon passes the arbiter's --kill-overrun-us). A kernel that does not end
+ *                          would otherwise share the card with the training until the guest's time limit. It is the
+ *                          guest that ends itself: the training may run as another user, and may not signal it.
  */
 #ifndef GUEST_BUBBLE_H
 #define GUEST_BUBBLE_H
@@ -49,6 +53,7 @@ static int b_held;                                   /* the window held now is a
 static uint32_t b_tok;                               /* its token */
 static uint64_t b_cap;                               /* never later than this: grant + what was asked for */
 static uint64_t b_wait_since;                        /* looking for a wait since then without getting one; 0: not looking */
+static uint64_t b_kill_ns;                           /* PAOD_KILL_OVERRUN_US; 0: never */
 static uint64_t b_seq;
 static uint64_t b_windows, b_revoked, b_hostact, b_fallbacks, b_held_ns, b_wait_ns;
 static struct {
@@ -56,6 +61,33 @@ static struct {
     uint64_t submits;
 } b_h0[PD_MAX_HOSTS];
 static int b_nh0;
+
+/* The watchdog of PAOD_KILL_OVERRUN_US. It reads only the shared window (no lock of this library), so a thread that is
+ * stuck in the driver with g_mu held cannot keep it from acting. */
+static void *bubble_watchdog(void *arg)
+{
+    (void)arg;
+    uint64_t over_since = 0;
+    for (;;) {
+        struct timespec ts = {0, 10 * 1000 * 1000};
+        nanosleep(&ts, NULL);
+        if (!__atomic_load_n(&b_held, __ATOMIC_ACQUIRE) || b_remaining(b_slot) > 0) {
+            over_since = 0;                          /* not inside a wait, or the wait is still ours */
+            continue;
+        }
+        const uint64_t now = pd_now();
+        if (!over_since) {
+            over_since = now;
+            continue;
+        }
+        if (now - over_since >= b_kill_ns) {
+            fprintf(stderr, "paod: still on the card %.0f ms after the training job took it back: ending this process "
+                    "(PAOD_KILL_OVERRUN_US)\n", (double)(now - over_since) / 1e6);
+            kill(getpid(), SIGKILL);
+        }
+    }
+    return NULL;
+}
 
 static void bubble_init(void)
 {
@@ -84,6 +116,17 @@ static void bubble_init(void)
         return;
     }
     b_slot = atoi(sl);
+    if ((p = getenv("PAOD_KILL_OVERRUN_US")) && *p)
+        b_kill_ns = (uint64_t)(atof(p) * 1e3);
+    if (b_kill_ns) {
+        pthread_t th;
+        pthread_attr_t at;
+        pthread_attr_init(&at);
+        pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+        if (pthread_create(&th, &at, bubble_watchdog, NULL) != 0)
+            b_kill_ns = 0;
+        pthread_attr_destroy(&at);
+    }
     b_state = 1;
     pd_log("waits of the training job are taken as windows: slot %d of %s, arbiter after %.0f ms without one", b_slot,
             shm, (double)b_fallback_ns / 1e6);
@@ -188,7 +231,7 @@ static int bubble_begin(uint64_t want_ns, uint64_t min_ns, uint64_t t0, uint64_t
         g_cur.source = PAOD_SRC_WAIT;
         b_wait_ns += now - b_wait_since;
         b_wait_since = 0;
-        b_held = 1;
+        __atomic_store_n(&b_held, 1, __ATOMIC_RELEASE);
         return 1;
     }
 }
@@ -201,7 +244,7 @@ static void bubble_end(struct paod_report *r, int paged)
     if (b_busy(b_slot) != b_tok)
         f |= PD_WF_REVOKED;                         /* the job did not wait any longer for us */
     b_end(b_slot, used);
-    b_held = 0;
+    __atomic_store_n(&b_held, 0, __ATOMIC_RELEASE);
     b_windows++;
     b_held_ns += used;
     if (f & PD_WF_REVOKED)

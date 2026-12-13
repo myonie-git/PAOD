@@ -56,7 +56,10 @@ each process under the caller's identity; see --device-group for card admission)
                               in front of --arbiter-arg / --forwarder-arg and sets guest defaults; those flags and the
                               --auto-window / --no-auto-window options given here still win. Written to <run-dir>/policy.json.
                                 standard      the recommended rules: forwarder --capacity-guard --net-gaps --backstop 0.97
-                                              --guard-window 120; arbiter --duty-headroom --max-window-us 60000; guests
+                                              --guard-window 120; arbiter --duty-headroom --max-window-us 60000
+                                              --kill-overrun-us 1000000 (a guest still on the card 1 s after its window
+                                              was taken back is killed; guests in a training's waits end themselves
+                                              the same way, PAOD_KILL_OVERRUN_US); guests
                                               with PAOD_AUTO=1 (all their GPU work in windows, timed trials found from
                                               CUDA events); the timing thread stays on the reserved core from its first
                                               window
@@ -158,11 +161,12 @@ BUBBLE_RULES = {
 # --policy: flags put in front of the user's own --arbiter-arg / --forwarder-arg (later flags win in both programs),
 # and defaults for guests. "minimal" adds nothing: every program's built-in defaults.
 POLICIES = {
-    "standard": {"arbiter": ["--duty-headroom", "--max-window-us", "60000"],
+    "standard": {"arbiter": ["--duty-headroom", "--max-window-us", "60000", "--kill-overrun-us", "1000000"],
                  "forwarder": ["--capacity-guard", "--net-gaps", "--backstop", "0.97", "--guard-window", "120"],
                  "auto_window": True, "clean_cpu_per_window": False},
     "minimal": {"arbiter": [], "forwarder": [], "auto_window": False, "clean_cpu_per_window": False},
-    "experimental": {"arbiter": ["--slack-fraction", "1.0", "--credit-borrow", "--step-duty", "--max-window-us", "60000"],
+    "experimental": {"arbiter": ["--slack-fraction", "1.0", "--credit-borrow", "--step-duty", "--max-window-us", "60000",
+                                 "--kill-overrun-us", "1000000"],
                      "forwarder": ["--latency-bank", "--net-gaps"], "auto_window": True, "clean_cpu_per_window": True},
 }
 
@@ -606,6 +610,16 @@ class Daemon:
             for m in g.get("members", []):
                 cmd += ["--also", m]
         return cmd + POLICIES[self.a.policy]["arbiter"] + self.a.arbiter_arg
+
+    def arbiter_flag(self, flag):
+        """The value the arbiter gets for `flag` (the policy's, then --arbiter-arg; the last one wins), or None."""
+        args, val = POLICIES[self.a.policy]["arbiter"] + self.a.arbiter_arg, None
+        for i, x in enumerate(args):
+            if x == flag and i + 1 < len(args):
+                val = args[i + 1]
+            elif x.startswith(flag + "="):
+                val = x.split("=", 1)[1]
+        return val
 
     def auto_window(self):
         if self.a.auto_window is not None:
@@ -1284,6 +1298,9 @@ class Daemon:
                 env["PAOD_CLEAN_CPU"] = str(gi["clean"][0])
             for k in ("PAOD_BUBBLE_LIB", "PAOD_BUBBLE_SHM", "PAOD_BUBBLE_SLOT"):
                 env.pop(k, None)
+            kill_us = self.arbiter_flag("--kill-overrun-us")
+            if kill_us and kill_us != "0":
+                env["PAOD_KILL_OVERRUN_US"] = kill_us    # the same rule inside a training's waits (guest_bubble.h)
             if len(gis) == 1 and gi.get("bubble"):    # a card of a training job that lends its waits (guest_bubble.h)
                 grp, k = gi["bubble"]
                 env["PAOD_BUBBLE_LIB"] = BUBBLE_LIB

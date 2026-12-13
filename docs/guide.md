@@ -131,12 +131,15 @@ still win. The rules in use are written to `<run-dir>/policy.json`.
 
 | Policy | Rules |
 |---|---|
-| `standard` (default) | Forwarder: `--capacity-guard --net-gaps --backstop 0.97 --guard-window 120`. Arbiter: `--duty-headroom --max-window-us 60000`. Tests run with `PAOD_AUTO=1`. Windows use 70 % of the published slack, and lending stops while the engine's KV-cache usage is high. |
+| `standard` (default) | Forwarder: `--capacity-guard --net-gaps --backstop 0.97 --guard-window 120`. Arbiter: `--duty-headroom --max-window-us 60000 --kill-overrun-us 1000000`. Tests run with `PAOD_AUTO=1`. A test still on the GPU 1 s after its window ended is killed. Windows use 70 % of the published slack, and lending stops while the engine's KV-cache usage is high. |
 | `minimal` | Every program's built-in defaults: 20 ms windows, no capacity rule, and the test's work outside timed trials is not put into windows. |
 | `experimental` | Per-request latency accounting with credit windows for single trials longer than the slack (forwarder `--latency-bank`, arbiter `--credit-borrow --step-duty`), with the reserved core held only during windows. |
 
 Other useful options:
-- Arbiter `--kill-overrun-us N`: end a test still on the card N µs after its window was taken back.
+- Arbiter `--kill-overrun-us N` (1 s in the standard and experimental policies): end a test still on the card N µs after its
+  window was taken back. Without it, a kernel that does not end shares the GPU with the service until the test's time
+  limit; next to vLLM the service then runs about three times slower per token. Tests that use a training job's waits
+  get the same limit (`PAOD_KILL_OVERRUN_US`) and end themselves, since the training may run as another user.
 - Arbiter `--catchup-after-us N` (default 100000): after a window that held the service longer than N µs, the
   next window waits until the service has caught up. Every request that arrived meanwhile must have its first
   token, and the service must have produced a token since the gate reopened. `0` turns this off.

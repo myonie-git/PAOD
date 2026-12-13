@@ -6,6 +6,8 @@
 #                                                             a new arbiter takes over the same gate block
 #   F4  a guest exceeds its time limit                     -> the daemon ends it and says why
 #   F5  two guests on one card                             -> the second waits for the first
+#   F6  a guest stays on the card after its window was taken back (one product that runs for seconds)
+#                                                          -> the arbiter kills it 1 s later (--kill-overrun-us)
 # usage: t_faults.sh CARD RUNDIR      results: RUNDIR/SUMMARY.txt (ends with DONE)
 set -u
 CARD=$1
@@ -103,4 +105,20 @@ grep -c '"ok": true' "$RUN/status.json" >> /dev/null
 kill -TERM $DPID
 wait $DPID 2>/dev/null
 tail -n 3 "$RUN/d/jobs.jsonl" | cut -c1-230 >> "$S"
+echo "== F6 a guest that stays on the card after its window (--kill-overrun-us 1000000)" >> "$S"
+"$HERE/build/paod-arbiter" --gpu "$UUID" --log "$RUN" --kill-overrun-us 1000000 > "$RUN/f6-arbiter.log" 2>&1 &
+ARB=$!
+sleep 0.5
+host 25 "$RUN/f6-host.log"
+sleep 5
+T0=$(date +%s.%N)
+LD_PRELOAD=$HERE/build/libpaod_guest.so PAOD_GPU=$UUID "$PY" "$HERE/tools/t_fault_guest.py" long "${F6_N:-30000}" \
+    > "$RUN/f6-guest.log" 2>&1
+echo "   F6: guest exit status $? after $(echo "$(date +%s.%N) - $T0" | bc | cut -c1-5) s" >> "$S"
+grep -E "killed" "$RUN/f6-arbiter.log" | cut -c1-200 >> "$S"
+grep -E "product took" "$RUN/f6-guest.log" >> "$S"
+wait $HOSTPID
+grep -E "steps" "$RUN/f6-host.log" | cut -c1-200 >> "$S"
+kill -TERM $ARB; wait $ARB 2>/dev/null
+echo "   (killed: exit status 137 and an arbiter line; a guest that finishes its product prints how long it took)" >> "$S"
 echo "DONE $(date '+%F %T')" >> "$S"

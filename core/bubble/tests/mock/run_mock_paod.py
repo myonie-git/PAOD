@@ -13,6 +13,9 @@ training's waits as their windows. Three runs of the data-parallel mock with one
             wait for PAOD_BUBBLE_FALLBACK_MS (300 here) and then gets its window from the arbiter (SRC_GATE).
   both      the arbiter and a lending training. The cards that wait give waits; the slow card has none and its guest
             gets a window from the arbiter every 300 ms; after the training has ended every window is the arbiter's.
+  overrun   no arbiter, a lending training, PAOD_KILL_OVERRUN_US=1000000. The guest of slot 0 stays in its 5th wait
+            for 3 s (G_OVERRUN_AFTER): it must end itself (SIGKILL) about 1 s after the training took the card back,
+            and the training must run to its end.
 
 Prints one line per run and per slot, "rc=0" when the run's checks hold; exit status 1 if any does not.
 """
@@ -206,6 +209,42 @@ ok &= check("both", n_gate_after > 20, f"only {n_gate_after} gate windows after 
 print(line("both", r, ctl["steps"]) + f" | from waits {n_wait}, from the gate while training {n_gate_run}, after it {n_gate_after}"
       + ("" if ok else "  CHECK FAILED"))
 print("\n".join(rows))
+
+# ---- overrun: a guest that stays in a wait after the training took the card back
+name = "overrun"
+shm = f"/ppb2i_{os.getpid()}_{name}"
+clean(shm)
+ps = []
+for s in range(4):
+    env = dict(os.environ, PAOD_GUEST_LIB=GLIB, PAOD_BUBBLE_LIB=LIB, PAOD_BUBBLE_SHM=shm, PAOD_BUBBLE_SLOT=str(s),
+               PAOD_GPU=CARDS[s], PAOD_DIR=os.path.join(out, "no-gate"), PAOD_KILL_OVERRUN_US="1000000",
+               G_OVERRUN_AFTER="5" if s == 0 else "0")
+    env.pop("PP_BUBBLE_SHM", None)
+    ps.append(subprocess.Popen([sys.executable, os.path.join(M, "paod_guest.py"), os.path.join(out, f"{name}_g{s}.json")],
+                               env=env, stderr=open(os.path.join(out, f"{name}_g{s}.err"), "w")))
+time.sleep(0.3)
+p, mshm = train(name, shm, True)
+t_dead = None
+while p.poll() is None:
+    if t_dead is None and ps[0].poll() is not None:
+        t_dead = time.monotonic()
+    time.sleep(0.005)
+o = p.communicate()[0]
+if t_dead is None and ps[0].poll() is not None:
+    t_dead = time.monotonic()
+stop(ps[1:])
+rc0 = ps[0].wait(timeout=10)
+clean(shm, mshm)
+err = open(os.path.join(out, f"{name}_g0.err")).read()
+t_over = next((float(x.split()[1]) for x in err.splitlines() if x.startswith("overrun ")), None)
+delay = (t_dead - t_over) if (t_dead and t_over) else None
+ok = check(name, p.returncode == 0 and "DEADLOCK" not in o and len(steps_of(name)) == steps, "the training failed")
+ok &= check(name, t_over is not None, "the guest never stayed in a wait")
+ok &= check(name, rc0 == -9 and "overrun survived" not in err, f"the guest was not killed (exit {rc0})")
+ok &= check(name, delay is not None and 0.95 < delay < 1.6, f"killed {delay} s after it began to stay")
+ok &= check(name, "ending this process" in err, "no line from the watchdog")
+print(f"== {name:9s} rc={p.returncode} steps={len(steps_of(name))} | slot 0 guest exit {rc0}, killed "
+      f"{delay if delay is None else round(delay, 3)} s after it began to stay" + ("" if ok else "  CHECK FAILED"))
 
 for b in bad:
     print("FAILED " + b)

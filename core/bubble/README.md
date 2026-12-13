@@ -208,6 +208,7 @@ lent. `pp2_window_cat`, `pp2_window_grant_ns`, `pp2_get_stats`, `pp2_stats_field
 | `PAOD_BUBBLE_LIB`, `PAOD_BUBBLE_SHM`, `PAOD_BUBBLE_SLOT` | set by the daemon | guest side: the library, the job's shared memory, this GPU's slot |
 | `PAOD_BUBBLE_FALLBACK_MS` | `2000` | guest side: ask the arbiter after this long without a wait; `0`: never |
 | `PAOD_BUBBLE_MIN_US` | `300` | guest side: least time a wait must have left to be taken |
+| `PAOD_KILL_OVERRUN_US` | unset | guest side: a guest still inside a wait this long after the job took the GPU back ends itself (SIGKILL); the daemon passes the arbiter's `--kill-overrun-us`, 1 s in the standard policy |
 
 ## Statistics and traces
 
