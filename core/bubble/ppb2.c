@@ -726,9 +726,54 @@ static void *poller(void *arg) {
 /* ------------------------------------------------------------------------- */
 /* Initialisation                                                             */
 /* ------------------------------------------------------------------------- */
+/* Installed for the whole node (/etc/ld.so.preload, after libpaod_host.so), this library is in every process. Which
+ * processes act as ranks of a job that lends its waits:
+ *   - a burst test the node daemon started (PAOD_ROLE=guest or PAOD_GPU set): never. Its own NCCL calls pass through;
+ *     the guest calls (pp_guest_*) work as before, on the shared memory the guest library names;
+ *   - a process with PP_BUBBLE_SHM in its environment (a job started with paod-run --host --bubble): as before;
+ *   - any other process: if the daemon has written <gate dir>/bubble-<GPU UUID> for the card it uses (paodd.py --bubble,
+ *     gate dir $PAOD_DIR or /dev/shm/paod-gate), it takes its settings from that file (KEY=VALUE lines; its own
+ *     environment wins). Read at its first NCCL call, when its card is current. No file: every call passes through.
+ * Returns 0 when the process lends nothing. */
+static int g_node_off;
+static int node_config(void) {
+    const char *role = getenv("PAOD_ROLE");
+    if ((role && !strcmp(role, "guest")) || getenv("PAOD_GPU")) return 0;
+    if (getenv("PP_BUBBLE_SHM")) return 1;
+    void *hc = dlopen("libcuda.so.1", RTLD_LAZY | RTLD_NOLOAD);
+    if (!hc) return 0;
+    CUresult (*getdev)(int *) = (CUresult (*)(int *))dlsym(hc, "cuCtxGetDevice");
+    CUresult (*getuuid)(unsigned char *, int) = (CUresult (*)(unsigned char *, int))dlsym(hc, "cuDeviceGetUuid_v2");
+    if (!getuuid) getuuid = (CUresult (*)(unsigned char *, int))dlsym(hc, "cuDeviceGetUuid");
+    int dev = -1;
+    unsigned char b[16];
+    if (!getdev || !getuuid || getdev(&dev) != 0 || getuuid(b, dev) != 0) return 0;
+    const char *dir = getenv("PAOD_DIR");
+    char path[512];
+    snprintf(path, sizeof path, "%s/bubble-GPU-%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+             dir && *dir ? dir : "/dev/shm/paod-gate", b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10],
+             b[11], b[12], b[13], b[14], b[15]);
+    FILE *f = fopen(path, "re");
+    if (!f) return 0;
+    char line[1024];
+    while (fgets(line, sizeof line, f)) {
+        char *eq = strchr(line, '=');
+        if (line[0] == '#' || !eq || eq == line) continue;
+        *eq = 0;
+        char *v = eq + 1;
+        v[strcspn(v, "\r\n")] = 0;
+        setenv(line, v, 0);
+    }
+    fclose(f);
+    return getenv("PP_BUBBLE_SHM") != NULL;
+}
+
 static void init_syms(void) {
     if (LD(&g_syms_done)) return;
-    open_shm_once();
+    pthread_mutex_lock(&g_init_mu);
+    if (!g_syms_done && !node_config()) g_node_off = 1;
+    pthread_mutex_unlock(&g_init_mu);
+    if (!g_node_off) open_shm_once();
     pthread_mutex_lock(&g_init_mu);
     if (g_syms_done) { pthread_mutex_unlock(&g_init_mu); return; }
     const char *h = getenv("PP_BUBBLE_HARVEST");
@@ -755,6 +800,7 @@ static void init_syms(void) {
     { const char *tp = getenv("PP2_TRACE"); g_trace_prefix = (tp && *tp) ? strdup(tp) : NULL; }
     g_trace_coll = (int)env_u64("PP2_TRACE_COLL", 1) != 0;
     g_spin = (int)env_u64("PP2_SPIN", 1) != 0;     /* default on: sleeping holds cost 1.3-1.9 % at 4 microbatches */
+    if (g_node_off) g_measure = g_harvest = 0;   /* lib_on() stays false: every call passes through */
     g_min_ns = env_u64("PP2_MIN_US", 4000) * 1000ull;
     g_margin_ns = env_u64("PP2_MARGIN_US", 2000) * 1000ull;
     g_hold_max_ns = env_u64("PP2_HOLD_MAX_MS", 3000) * 1000000ull;

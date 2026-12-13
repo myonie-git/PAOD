@@ -5,6 +5,9 @@
 #         guests  the same plus one burst test per card, started with  paod-run --gpu N -- guest_paod.py  (it uses
 #                 the ordinary window interface only). The trainer switches the tests on and off every --duty-period
 #                 steps (train_ddp2.py --duty-file), so the run is its own control
+#         node    as guests, but the trainer is started as always, without paod-run: only LD_PRELOAD (as /etc/ld.so.preload
+#                 would give it) and no setting of the library in its environment, which then reads them from the file the
+#                 daemon writes for each card (<gate dir>/bubble-<GPU UUID>)
 #         ref     no trainer: the burst tests alone on the idle cards for REF_S seconds (60), the exclusive reference
 #         gate, gateguests   as host and guests, but the daemon is started without --bubble and the trainer with
 #                 paod-run --host  alone: an ordinary resident job with the gate library only. Every window of the
@@ -56,7 +59,7 @@ if [ "$MODE" != ctl ]; then
 fi
 
 DUTY_ARGS=()
-if [ "$MODE" = guests ] || [ "$MODE" = gateguests ] || [ "$MODE" = ref ]; then
+if [ "$MODE" = guests ] || [ "$MODE" = gateguests ] || [ "$MODE" = ref ] || [ "$MODE" = node ]; then
   GENV=(G_N="${GUEST_N:-150}" G_GO="$OUT/go" G_OPS="${GUEST_OPS:-}")
   if [ "$MODE" != ref ]; then DUTY=$OUT/duty.flag; DUTY_ARGS=(--duty-file "$DUTY"); GENV+=(G_DUTY_FILE="$DUTY"); else GENV+=(G_SECONDS="$REF_S"); fi
   i=0
@@ -94,6 +97,9 @@ else
   TRAIN=("$PY" -m torch.distributed.run --standalone --nproc-per-node="$NC" --master-port=$PORT "$W/train_ddp2.py" --out "$OUT" "${DUTY_ARGS[@]}" "$@")
   if [ "$MODE" = ctl ]; then
     setsid env CUDA_VISIBLE_DEVICES="$CARDS" timeout -k 10 "$RUN_TIMEOUT" "${TRAIN[@]}" > "$OUT/stdout.log" 2>&1 &
+  elif [ "$MODE" = node ]; then
+    setsid env CUDA_VISIBLE_DEVICES="$CARDS" LD_PRELOAD="$C/build/libpaod_host.so:$C/build/libppb2.so" \
+        timeout -k 10 "$RUN_TIMEOUT" "${TRAIN[@]}" > "$OUT/stdout.log" 2>&1 &
   else
     env CUDA_VISIBLE_DEVICES="$CARDS" "$PY" "$C/paod-run" "${HOSTOPT[@]}" --timeout "$RUN_TIMEOUT" -- "${TRAIN[@]}" > "$OUT/stdout.log" 2>&1 &
   fi

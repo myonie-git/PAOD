@@ -105,6 +105,9 @@ Lending a service's free KV-cache memory (kvlend/, vLLM 0.34, single-card servic
 Lending the waits of a training job on several cards (bubble/: data parallel and pipeline parallel)
   --bubble CARDS[=RULE]       CARDS (0+1+2+3) run one training job, started with
                                   paod-run --host --bubble [--gpu CARD] -- torchrun ... train.py ...
+                              or, with the libraries installed for the node (/etc/ld.so.preload lists libpaod_host.so
+                              and libppb2.so), started as always, by anyone: its processes then find the settings in
+                              <gate dir>/bubble-<GPU UUID>, which the daemon writes for each card of the group.
                               The job runs as given; its processes get libpaod_host.so and libppb2.so preloaded. In
                               data parallelism a rank that reaches the step's first gradient all-reduce before the
                               slowest rank waits there; in pipeline parallelism a stage waits for its neighbours. The
@@ -499,6 +502,7 @@ class Daemon:
             for k, u in enumerate(cards):
                 self.gpus[u]["bubble"] = (grp, k)
             self.bubble_shm(grp, fresh=True)
+            self.bubble_node_files(grp)
             self.bubbles.append(grp)
         self.children = []                      # (name, Popen, cmd, env)
         self.child_lock = threading.Lock()      # start/restart of children (watch_children, set_tier)
@@ -533,6 +537,27 @@ class Daemon:
         fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o666)
         os.fchmod(fd, 0o666)
         os.close(fd)
+
+    def bubble_node_files(self, grp, remove=False):
+        """For a job not started through the daemon (libppb2.so installed for the node in /etc/ld.so.preload): the
+        settings its processes would get in their environment, in <gate dir>/bubble-<GPU UUID> for each card of the
+        group, where the library reads them at its first NCCL call. Readable by every user: the job may run as anyone."""
+        gate_dir = os.environ.get("PAOD_DIR", "/dev/shm/paod-gate")
+        settings = dict({"PP_BUBBLE_SHM": grp["shm"], "PP_BUBBLE_CARDS": ",".join(grp["cards"])}, **BUBBLE_RULES[grp["rule"]])
+        for u in grp["cards"]:
+            path = os.path.join(gate_dir, f"bubble-{u}")
+            if remove:
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+                continue
+            os.makedirs(gate_dir, exist_ok=True)
+            tmp = path + f".{os.getpid()}"
+            with open(tmp, "w") as f:
+                f.write("".join(f"{k}={v}\n" for k, v in settings.items()))
+            os.chmod(tmp, 0o644)
+            os.replace(tmp, path)
 
     def bubble_of(self, req, gpu):
         """The --bubble group a host job belongs to: the one of its card (paod-run --gpu), else the only one."""
@@ -1482,6 +1507,7 @@ class Daemon:
             except subprocess.TimeoutExpired:
                 p.kill()
         for grp in self.bubbles:
+            self.bubble_node_files(grp, remove=True)
             try:
                 os.unlink("/dev/shm" + grp["shm"])
             except OSError:

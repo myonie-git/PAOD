@@ -208,6 +208,10 @@ each process under the caller's identity. Three settings need the administrator:
   test process moves there instead. Pinning the reserved cores to their base frequency makes CPU-bound trials
   independent of the machine's load.
 - **Clock lock.** Start `sudo python3 core/clockd.py --user USER --gpu N`, then use `paodd.py --lock-clocks MHZ`.
+- **Node-wide installation.** `/etc/ld.so.preload` lists `libpaod_host.so`, then `libpaod_kvlend.so` (memory lending)
+  and `libppb2.so` (training waits) as needed. Services and training jobs then start as always, by anyone. Each library
+  acts only where the daemon has set it up: the gate on the GPUs it manages (`--gpu`), memory lending on the GPUs of
+  `--kv-lend` and `--train-lend`, training waits on the GPUs of `--bubble`. Everywhere else every call passes through.
 
 ## Limitations
 

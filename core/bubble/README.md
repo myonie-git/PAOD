@@ -117,6 +117,18 @@ the job's environment wins. The data-parallel rules act only in processes withou
 pipeline-parallel job gets its receive, send+receive and collective holds from the same settings. A guest on one GPU
 of a group gets the `PAOD_BUBBLE_*` variables (see Environment); `--bubble-fallback-ms` sets the fallback time.
 
+Installed for the node, the job does not need `paod-run` at all. Root lists `libpaod_host.so` and then `libppb2.so` in
+`/etc/ld.so.preload`, and the training job is started as always, by anyone:
+
+    torchrun --nproc-per-node=4 train.py ...                                    # unchanged, no paod-run
+
+The daemon writes the settings above for each GPU of a group to `<gate dir>/bubble-<GPU UUID>` (gate dir `$PAOD_DIR`,
+default `/dev/shm/paod-gate`), and removes them when it stops. A process without `PP_BUBBLE_SHM` in its environment
+reads the file of its GPU at its first NCCL call; with no file there (a GPU outside every group), every call passes
+straight through. Burst tests started by the daemon (`PAOD_ROLE=guest`) never act as ranks, so a test's own NCCL calls
+pass through as well. The shared memory is not emptied between jobs in this mode: restart the daemon between jobs if
+a job leaves its communicators behind (see Limitations).
+
 Without the daemon:
 
     rm -f /dev/shm/ppb-job                    # no state from an earlier run
